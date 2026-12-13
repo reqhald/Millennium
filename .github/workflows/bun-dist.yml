@@ -1,0 +1,227 @@
+# Build the bun node_modules dependency tarball that the yarb overlay's
+# games-util/millennium ebuild consumes, and publish it as an asset of a
+# GitHub Release named after the upstream tag.
+#
+# The tarball holds the bun workspace dependencies installed for
+# src/typescript: the root node_modules store plus the per-package ones
+# (ttc/, sdk/, frontend/), including the .bin directories bun links lazily
+# on first build. zstd -19; ~25 MB for 3.7.0.
+#
+# The ebuild fetches it as
+#   https://github.com/reqhald/Millennium/releases/download/v${MY_PV}/millennium-${PV}-bun-node_modules.tar.zst
+# i.e. the asset follows the ebuild naming convention: tag v3.7.0-beta.1
+# serves PV 3.7.0_beta1 (the workflow applies the inverse of the ebuild's
+# MY_PV expansion), so stable and prerelease releases alike drop a
+# tarball named exactly the way the ebuild expects.
+#
+# Triggers:
+#   - workflow_dispatch: optional `version` input (3.7.0, v3.7.0,
+#     3.7.0-beta.1, v3.7.0-beta.1 all accepted); empty = upstream's
+#     latest stable release plus latest prerelease, whichever do not
+#     have a release here yet. An explicit version rebuilds and
+#     replaces the asset on an existing release.
+#   - push to this branch: exercises the workflow itself (and builds
+#     whatever latest stable/prerelease still lacks a tarball).
+#   - schedule: daily. GitHub only fires scheduled workflows from the
+#     default branch, so this one stays inert while the file lives only on
+#     bun-dist; move it to the default branch to enable unattended runs.
+#
+name: Bun node_modules dist
+
+on:
+  push:
+    branches: [bun-dist]
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build deps for (3.7.0 or v3.7.0-beta.1); empty = latest stable + latest prerelease lacking a release"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UPSTREAM_REPO: SteamClientHomebrew/Millennium
+  # Matches the bun the ebuild's dev-lang/bun-bin dependency provides on the
+  # packaging machine; the workspace lockfile is bun v1 format.
+  BUN_VERSION: "1.4.4"
+
+jobs:
+  resolve:
+    name: Resolve target versions
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Sync tags with upstream and plan targets
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}"
+          git fetch --tags --force upstream
+          # Keep this fork's tags in sync with upstream's; no-op when equal.
+          git push origin --tags
+
+          ver="${INPUT_VERSION:-}"
+          ver="${ver#v}"
+          if [ -n "$ver" ]; then
+            vers="$ver"
+          else
+            # Upstream's latest stable release and latest prerelease
+            # (GitHub excludes drafts; the releases list is newest-first,
+            # so the first prerelease is the latest beta). Betas get the
+            # ebuild's _beta naming like everything else.
+            stable="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+            pre="$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=30" \
+              --jq '[.[] | select(.prerelease)] | .[0].tag_name // empty')"
+            vers="$(printf '%s\n%s\n' "${stable#v}" "${pre#v}" | awk 'NF' | awk '!seen[$0]++')"
+          fi
+
+          released="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq '.[].tag_name' || true)"
+          targets='[]'
+          for ver in $vers; do
+            tag="v${ver}"
+            # An explicit version always rebuilds; automatic runs only
+            # fill gaps.
+            if [ -z "$INPUT_VERSION" ] && printf '%s\n' "$released" | grep -qx -- "$tag"; then
+              echo "${tag} already has a release; skipping."
+              continue
+            fi
+            if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+              echo "::error::upstream has no tag ${tag}"
+              exit 1
+            fi
+            # ebuild PV form: 3.7.0-beta.1 -> 3.7.0_beta1, the inverse of
+            # the ebuild's MY_PV expansion; the archive top dir keeps the
+            # tag form (GitHub strips the leading v from archive names).
+            pv="${ver//-beta./_beta}"
+            targets="$(jq -c \
+              --arg tag "$tag" --arg pv "$pv" --arg ver "$ver" \
+              '. + [{tag: $tag, pv: $pv, asset: "millennium-" + $pv + "-bun-node_modules.tar.zst", top: "Millennium-" + $ver}]' \
+              <<< "$targets")"
+          done
+          echo "targets=${targets}" >> "$GITHUB_OUTPUT"
+          echo "Planned targets: ${targets}"
+
+  build:
+    name: Build ${{ matrix.target.tag }}
+    needs: resolve
+    if: needs.resolve.outputs.targets != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    steps:
+      - name: Set up bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install workspace dependencies
+        env:
+          TAG: ${{ matrix.target.tag }}
+          TOP: ${{ matrix.target.top }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o src.tar.gz \
+            "https://github.com/${UPSTREAM_REPO}/archive/refs/tags/${TAG}.tar.gz"
+          mkdir -p src
+          tar -xzf src.tar.gz -C src
+          # Clean HOME so no bun cache leaks between runs.
+          export HOME="${PWD}/home"
+          mkdir -p "$HOME"
+          cd "src/${TOP}/src/typescript"
+          bun install --frozen-lockfile
+
+      - name: Force bun's lazy per-package linking, then verify
+        env:
+          TOP: ${{ matrix.target.top }}
+        run: |
+          set -euo pipefail
+          export HOME="${PWD}/home"
+          cd "src/${TOP}/src/typescript"
+          # bun links the per-package node_modules (including .bin) lazily on
+          # the first build, not during install; a tarball taken right after
+          # install is broken ("rollup: command not found" in src_prepare).
+          # Run the three builds once to force the linking. ttc goes first:
+          # the frontend build drives ttc's compiled CLI.
+          for ts in ttc sdk frontend; do
+            ( cd "$ts" && bun run build ) || { echo "::error::build failed in $ts"; exit 1; }
+          done
+          for ts in ttc sdk frontend; do
+            test -d "$ts/node_modules/.bin" || { echo "::error::missing $ts/node_modules/.bin"; exit 1; }
+          done
+
+      - name: Pack the tarball
+        env:
+          TOP: ${{ matrix.target.top }}
+          ASSET: ${{ matrix.target.asset }}
+        run: |
+          set -euo pipefail
+          cd "src/${TOP}"
+          tar -cf - \
+            src/typescript/node_modules \
+            src/typescript/ttc/node_modules \
+            src/typescript/sdk/node_modules \
+            src/typescript/frontend/node_modules \
+            | zstd -q -19 -T0 -o "${GITHUB_WORKSPACE}/${ASSET}"
+          ls -la "${GITHUB_WORKSPACE}/${ASSET}"
+
+      - name: Sanity-check the tarball on a fresh source tree
+        env:
+          TOP: ${{ matrix.target.top }}
+          ASSET: ${{ matrix.target.asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p sanity
+          tar -xzf src.tar.gz -C sanity
+          tar --zstd -xf "${GITHUB_WORKSPACE}/${ASSET}" -C "sanity/${TOP}"
+          # Clean HOME: the check must pass with no bun cache, the way the
+          # ebuild consumes the tarball.
+          export HOME="${PWD}/sanity-home"
+          mkdir -p "$HOME"
+          cd "sanity/${TOP}/src/typescript"
+          for ts in ttc sdk frontend; do
+            ( cd "$ts" && bun run build ) || { echo "::error::sanity build failed in $ts"; exit 1; }
+          done
+          # The two bundles generate_virtfs.cmake embeds into virtfs.h.
+          test -f sdk/build/millennium.js -a -f .frontend.bin \
+            || { echo "::error::missing TS outputs"; exit 1; }
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.target.tag }}
+          ASSET: ${{ matrix.target.asset }}
+        run: |
+          set -euo pipefail
+          asset="${GITHUB_WORKSPACE}/${ASSET}"
+          test -s "$asset"
+          prerelease=()
+          case "$TAG" in *-beta*) prerelease=(--prerelease) ;; esac
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$asset" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$asset" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes "bun node_modules dependencies for ${TAG}, built by the bun-dist workflow." \
+              "${prerelease[@]}"
+          fi
