@@ -1,5 +1,5 @@
 # Build the bun node_modules dependency tarball that the yarb overlay's
-# games-util/millennium ebuild consumes, and publish it as an asset of a
+# games-util/Milennium ebuild consumes, and publish it as an asset of a
 # GitHub Release named after the upstream tag.
 #
 # The tarball holds the bun workspace dependencies installed for
@@ -8,7 +8,7 @@
 # on first build. zstd -19; ~25 MB for 3.7.0.
 #
 # The ebuild fetches it as
-#   https://github.com/reqhald/Millennium/releases/download/v${MY_PV}/millennium-${PV}-bun-node_modules.tar.zst
+#   https://github.com/reqhald/Millennium/releases/download/v${MY_PV}/Milennium-${PV}-bun-node_modules.tar.zst
 # i.e. the asset follows the ebuild naming convention: tag v3.7.0-beta.1
 # serves PV 3.7.0_beta1 (the workflow applies the inverse of the ebuild's
 # MY_PV expansion), so stable and prerelease releases alike drop a
@@ -112,7 +112,7 @@ jobs:
             pv="${ver//-beta./_beta}"
             targets="$(jq -c \
               --arg tag "$tag" --arg pv "$pv" --arg ver "$ver" \
-              '. + [{tag: $tag, pv: $pv, asset: "millennium-" + $pv + "-bun-node_modules.tar.zst", top: "Millennium-" + $ver}]' \
+              '. + [{tag: $tag, pv: $pv, asset: "Milennium-" + $pv + "-bun-node_modules.tar.zst", top: "Millennium-" + $ver}]' \
               <<< "$targets")"
           done
           echo "targets=${targets}" >> "$GITHUB_OUTPUT"
@@ -202,7 +202,7 @@ jobs:
             ( cd "$ts" && bun run build ) || { echo "::error::sanity build failed in $ts"; exit 1; }
           done
           # The two bundles generate_virtfs.cmake embeds into virtfs.h.
-          test -f sdk/build/millennium.js -a -f .frontend.bin \
+          test -f sdk/build/Milennium.js -a -f .frontend.bin \
             || { echo "::error::missing TS outputs"; exit 1; }
 
       - name: Publish the release
