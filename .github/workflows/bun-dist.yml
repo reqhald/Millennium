@@ -14,14 +14,19 @@
 # MY_PV expansion), so stable and prerelease releases alike drop a
 # tarball named exactly the way the ebuild expects.
 #
+# Behavior: projg2/*-dist-mirror-action style mirroring. Every upstream
+# tag without a release here gets its tag synced (the PUSH_TOKEN push
+# below) and a tarball built and published under that tag. Tags whose
+# trees predate the src/typescript bun workspace (the v2.x era carries
+# no lockfile at all) are synced but skipped for tarballs, with a notice.
+#
 # Triggers:
 #   - workflow_dispatch: optional `version` input (3.7.0, v3.7.0,
-#     3.7.0-beta.1, v3.7.0-beta.1 all accepted); empty = upstream's
-#     latest stable release plus latest prerelease, whichever do not
-#     have a release here yet. An explicit version rebuilds and
-#     replaces the asset on an existing release.
-#   - push to this branch: exercises the workflow itself (and builds
-#     whatever latest stable/prerelease still lacks a tarball).
+#     3.7.0-beta.1, v3.7.0-beta.1 all accepted); empty = mirror mode,
+#     every tag lacking a release here. An explicit version rebuilds
+#     and replaces the asset on an existing release.
+#   - push to this branch: exercises the workflow itself (and mirrors
+#     whatever still lacks a tarball).
 #   - schedule: daily. GitHub only fires scheduled workflows from the
 #     default branch, so this one stays inert while the file lives only on
 #     bun-dist; move it to the default branch to enable unattended runs.
@@ -36,7 +41,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to build deps for (3.7.0 or v3.7.0-beta.1); empty = latest stable + latest prerelease lacking a release"
+        description: "Version to build deps for (3.7.0 or v3.7.0-beta.1); empty = every upstream tag lacking a release here (mirror mode)"
         required: false
         type: string
 
@@ -97,14 +102,11 @@ jobs:
           if [ -n "$ver" ]; then
             vers="$ver"
           else
-            # Upstream's latest stable release and latest prerelease
-            # (GitHub excludes drafts; the releases list is newest-first,
-            # so the first prerelease is the latest beta). Betas get the
-            # ebuild's _beta naming like everything else.
-            stable="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
-            pre="$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=30" \
-              --jq '[.[] | select(.prerelease)] | .[0].tag_name // empty')"
-            vers="$(printf '%s\n%s\n' "${stable#v}" "${pre#v}" | awk 'NF' | awk '!seen[$0]++')"
+            # Mirror mode: every tag the fork knows about. The upstream
+            # fetch above merged all of upstream's tags into the local tag
+            # set (the fork's own tags are a subset), so list them all and
+            # let the release check below carve out the gaps.
+            vers="$(git tag --list | sed 's|^v||' | sort -V)"
           fi
 
           released="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq '.[].tag_name' || true)"
@@ -144,12 +146,8 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.resolve.outputs.targets) }}
     steps:
-      - name: Set up bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - name: Install workspace dependencies
+      - name: Fetch source and check for the bun workspace
+        id: src
         env:
           TAG: ${{ matrix.target.tag }}
           TOP: ${{ matrix.target.top }}
@@ -159,6 +157,28 @@ jobs:
             "https://github.com/${UPSTREAM_REPO}/archive/refs/tags/${TAG}.tar.gz"
           mkdir -p src
           tar -xzf src.tar.gz -C src
+          # Mirror tags predate the src/typescript bun workspace (the v2.x
+          # era trees carry no lockfile at all); there is nothing to tarball
+          # for them, so skip quietly instead of failing the matrix entry.
+          if [ ! -f "src/${TOP}/src/typescript/bun.lock" ]; then
+            echo "::notice::${TAG} has no src/typescript bun workspace; nothing to mirror"
+            echo "has_workspace=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "has_workspace=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up bun
+        if: steps.src.outputs.has_workspace == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install workspace dependencies
+        if: steps.src.outputs.has_workspace == 'true'
+        env:
+          TOP: ${{ matrix.target.top }}
+        run: |
+          set -euo pipefail
           # Clean HOME so no bun cache leaks between runs.
           export HOME="${PWD}/home"
           mkdir -p "$HOME"
@@ -166,6 +186,7 @@ jobs:
           bun install --frozen-lockfile
 
       - name: Force bun's lazy per-package linking, then verify
+        if: steps.src.outputs.has_workspace == 'true'
         env:
           TOP: ${{ matrix.target.top }}
         run: |
@@ -185,6 +206,7 @@ jobs:
           done
 
       - name: Pack the tarball
+        if: steps.src.outputs.has_workspace == 'true'
         env:
           TOP: ${{ matrix.target.top }}
           ASSET: ${{ matrix.target.asset }}
@@ -200,6 +222,7 @@ jobs:
           ls -la "${GITHUB_WORKSPACE}/${ASSET}"
 
       - name: Sanity-check the tarball on a fresh source tree
+        if: steps.src.outputs.has_workspace == 'true'
         env:
           TOP: ${{ matrix.target.top }}
           ASSET: ${{ matrix.target.asset }}
@@ -216,11 +239,32 @@ jobs:
           for ts in ttc sdk frontend; do
             ( cd "$ts" && bun run build ) || { echo "::error::sanity build failed in $ts"; exit 1; }
           done
-          # The two bundles generate_virtfs.cmake embeds into virtfs.h.
-          test -f sdk/build/Milennium.js -a -f .frontend.bin \
-            || { echo "::error::missing TS outputs"; exit 1; }
+          # The assets generate_virtfs.cmake embeds into virtfs.h must exist
+          # after the builds. Derive them from this tag's own cmake instead
+          # of hardcoding paths: upstream moved these around between releases
+          # (the old hardcoded sdk/build/Milennium.js check broke on 3.9.0,
+          # whose rollup emits lowercase millennium.js, while the tarball was
+          # fine).
+          cd "../.."
+          virtfs="scripts/cmake/generate_virtfs.cmake"
+          assets=()
+          if [ -f "$virtfs" ]; then
+            while IFS= read -r a; do assets+=("$a"); done < <(
+              grep -E 'emit_embed_asset\(' "$virtfs" \
+                | grep -oE 'MILLENNIUM_BASE}/[^"]+' \
+                | sed 's|^MILLENNIUM_BASE}/||' | sort -u)
+          fi
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "::notice::no literal embed assets in ${virtfs}; skipped asset check"
+            exit 0
+          fi
+          for a in "${assets[@]}"; do
+            test -f "$a" || { echo "::error::missing embedded asset: $a"; exit 1; }
+          done
+          echo "Embedded assets present: ${assets[*]}"
 
       - name: Publish the release
+        if: steps.src.outputs.has_workspace == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ matrix.target.tag }}
