@@ -69,13 +69,28 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           git remote add upstream "https://github.com/${UPSTREAM_REPO}"
           git fetch --tags --force upstream
           # Keep this fork's tags in sync with upstream's; no-op when equal.
-          git push origin --tags
+          # This push needs PUSH_TOKEN (a PAT with the `workflow` scope):
+          # catching up on new upstream tags delivers commits that may touch
+          # .github/workflows/, and GitHub rejects such pushes from the
+          # default GITHUB_TOKEN, which cannot be granted `workflows`
+          # permission. Drop the extraheader actions/checkout set for
+          # GITHUB_TOKEN so the credentials embedded in the push URL are
+          # the ones actually used.
+          if [ -z "${PUSH_TOKEN:-}" ]; then
+            echo "::warning::PUSH_TOKEN secret is not set; skipping tag sync"
+          else
+            git config --local --unset-all http.https://github.com/.extraheader || true
+            git push \
+              "https://${GITHUB_REPOSITORY_OWNER}:${PUSH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+              --tags
+          fi
 
           ver="${INPUT_VERSION:-}"
           ver="${ver#v}"
